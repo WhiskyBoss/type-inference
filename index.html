@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hindley-Milner 型別推論玩具（type-inference）</title>
+<style>
+:root{--bg:#0c1a1a;--card:#14302e;--ink:#e6f4f1;--mut:#9fc4bd;--acc:#2dd4bf;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--line:#1f4a45}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header,main,footer{max-width:1080px;margin:0 auto;padding:16px}
+h1{font-size:1.5rem;margin:.2em 0}h2{font-size:1.1rem;margin:.2em 0 .5em}
+.sub{color:var(--mut)}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:14px 0}
+textarea,button{font:inherit;border-radius:8px;border:1px solid var(--line);background:#071212;color:var(--ink);padding:9px}
+textarea{width:100%;min-height:110px;font-family:ui-monospace,Menlo,monospace}
+button{background:#0f766e;border-color:#14b8a6;cursor:pointer;min-height:44px;padding:9px 16px}
+button.secondary{background:#1f4a45}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.mono{font-family:ui-monospace,Menlo,monospace}.mut{color:var(--mut)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.result{font-family:ui-monospace,Menlo,monospace;font-size:1.15rem;background:#071212;border:1px solid var(--acc);border-radius:10px;padding:14px;word-break:break-word}
+.err{background:#450a0a;border:1px solid var(--bad);border-radius:8px;padding:10px;white-space:pre-wrap}
+.note{background:#042f2e;border:1px solid #0f766e;border-radius:8px;padding:10px}
+ol.steps{font-size:.92rem;padding-left:1.5em}ol.steps li{margin:3px 0}
+footer{color:var(--mut);font-size:.88rem;border-top:1px solid var(--line)}
+code{background:#071212;padding:1px 5px;border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:.9rem;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:5px 8px;text-align:left}th{background:#071212}
+</style>
+</head>
+<body>
+<header>
+<h1>λ Hindley-Milner 型別推論玩具</h1>
+<p class="sub">寫一小段 mini-ML，Algorithm W 會用 unification（統一）推導出最一般的型別（principal type）——不用寫任何型別註記。逐步追蹤每一次統一，看看型別是怎麼被「逼」出來的。</p>
+</header>
+<main>
+<section class="card">
+<h2>範例</h2>
+<div class="row" id="presets"></div>
+<h2 style="margin-top:14px">運算式編輯器</h2>
+<textarea id="expr" aria-label="運算式">let compose f g x = f (g x) in compose</textarea>
+<p class="mut">語法：<code>let x = e in e</code>、<code>let rec f x = e in e</code>、<code>fun x -&gt; e</code>、<code>if e then e else e</code>、配對 <code>(e, e)</code>、串列 <code>[1; 2; 3]</code> 與 <code>x :: xs</code>、函數套用 <code>f x</code>、整數/布林/字串/<code>()</code>。內建：<code>fst snd head tail length not</code>；運算子 <code>+ - * /</code>（整數）、<code>= &lt; &gt; &lt;= &gt;= &lt;&gt;</code>（整數比較，簡化）、<code>&amp;&amp; ||</code>。</p>
+<div class="row"><button id="run">▶ 推論型別</button></div>
+</section>
+
+<section class="card"><h2>推論結果（principal type）</h2><div id="result"></div></section>
+<section class="card"><h2>統一（unification）逐步追蹤</h2><div id="trace"></div>
+<p class="mut">追蹤中的型別變數以建立順序命名（'a、'b、…），最終結果會重新由 'a 起依出現順序命名；「統一 X = Y」表示要求兩者為同一型別，變數會被綁定或兩個結構逐一對齊。</p></section>
+
+<section class="card"><h2>Algorithm W 在做什麼？</h2>
+<ol>
+<li>遇到 <code>fun x -&gt; e</code>：給 x 一個全新型別變數，先假設、後求解。</li>
+<li>遇到套用 <code>f x</code>：要求 f 的型別是「x 的型別 -&gt; 某個新變數」，用 unification 解出。</li>
+<li>遇到 <code>let x = e in body</code>：把 e 的型別中「不受外層約束」的變數<strong>泛化</strong>（generalize，如 ∀'a. 'a -&gt; 'a），每次使用 x 時再<strong>實例化</strong>（instantiate）成新變數——這就是 let 多型。</li>
+<li><strong>Occurs check</strong>：若要把變數 'a 綁成包含 'a 自己的型別（如 'a = 'a -&gt; 'b），那是無限型別，必須拒絕——試試範例「occurs check」。</li>
+</ol>
+<table>
+<tr><th>範例</th><th>推論結果</th></tr>
+<tr><td class="mono">fun x -&gt; x</td><td class="mono">'a -&gt; 'a</td></tr>
+<tr><td class="mono">fun p -&gt; (snd p, fst p)</td><td class="mono">('a * 'b) -&gt; 'b * 'a</td></tr>
+<tr><td class="mono">let id = fun x -&gt; x in (id 1, id true)</td><td class="mono">int * bool（let 多型）</td></tr>
+</table>
+<div class="note" style="margin-top:12px">⚠️ 簡化聲明：這是教學用 mini-ML——沒有型別註記、pattern matching、record、variant、模組、例外或副作用；比較運算子只接受整數（真實 ML 的 <code>=</code> 是多型的）；<code>/</code> 是整數除法；遞迴只能用 <code>let rec</code> 且不做 value restriction 的完整處理。推論核心（Algorithm W + occurs check + let 泛化）是真實實作，不是查表。</div>
+</section>
+</main>
+<footer>
+<p>免責聲明：本網站僅供教育與學習用途（educational use only），推論結果以 Hindley-Milner 理論為準，不保證與任何特定語言實作（OCaml/Haskell 等）的完整型別系統一致。全部運算在本機瀏覽器執行，不蒐集、不上傳任何資料。</p>
+</footer>
+<script>
+'use strict';
+var PRESETS=[
+ {name:'恆等函數',expr:'fun x -> x'},
+ {name:'函數合成 compose',expr:'let compose f g x = f (g x) in compose'},
+ {name:'配對交換 swap',expr:'fun p -> (snd p, fst p)'},
+ {name:'let 多型',expr:'let id = fun x -> x in (id 1, id true)'},
+ {name:'遞迴階乘',expr:'let rec fact n = if n <= 1 then 1 else n * fact (n - 1) in fact'},
+ {name:'串列 map（遞迴）',expr:'let rec map f xs = if xs = [] then [] else f (head xs) :: map f (tail xs) in map'},
+ {name:'串列長度',expr:'let rec len xs = if xs = [] then 0 else 1 + len (tail xs) in len'},
+ {name:'occurs check（應失敗）',expr:'fun x -> x x'},
+ {name:'型別錯誤（應失敗）',expr:'1 + true'},
+ {name:'if 分支不一致（應失敗）',expr:'if true then 1 else "hello"'}
+];
+
+/* ---------- Tokenizer ---------- */
+var KEYWORDS=['let','rec','in','fun','if','then','else','true','false'];
+function tokenize(src){
+  var toks=[],i=0,s=String(src);
+  while(i<s.length){
+    var c=s[i];
+    if(/\s/.test(c)){i++;continue;}
+    if(c==='"'){var j=i+1,out='';while(j<s.length&&s[j]!=='"'){if(s[j]==='\\'&&j+1<s.length){out+=s[j+1];j+=2;}else{out+=s[j];j++;}}
+      if(j>=s.length)throw new Error('字串未結束（缺右引號）');toks.push({t:'string',v:out});i=j+1;continue;}
+    if(/[0-9]/.test(c)){var m=/^\d+/.exec(s.slice(i));toks.push({t:'int',v:parseInt(m[0],10)});i+=m[0].length;continue;}
+    if(/[A-Za-z_]/.test(c)){var m2=/^[A-Za-z_][A-Za-z0-9_']*/.exec(s.slice(i));
+      toks.push({t:KEYWORDS.indexOf(m2[0])>=0?'kw':'ident',v:m2[0]});i+=m2[0].length;continue;}
+    var two=s.slice(i,i+2);
+    if(['->','::','<=','>=','<>','&&','||'].indexOf(two)>=0){toks.push({t:'op',v:two});i+=2;continue;}
+    if('+-*/=<>()[],;'.indexOf(c)>=0){toks.push({t:'op',v:c});i++;continue;}
+    throw new Error('無法辨識的字元：'+c);
+  }
+  toks.push({t:'eof',v:''});return toks;
+}
+
+/* ---------- Parser ---------- */
+function parse(src){
+  var toks=tokenize(src),pos=0;
+  function peek(){return toks[pos];}
+  function next(){return toks[pos++];}
+  function isOp(v){return peek().t==='op'&&peek().v===v;}
+  function isKw(v){return peek().t==='kw'&&peek().v===v;}
+  function expectOp(v){if(!isOp(v))throw new Error('預期「'+v+'」，但看到「'+(peek().v||'結尾')+'」');next();}
+  function expectKw(v){if(!isKw(v))throw new Error('預期「'+v+'」，但看到「'+(peek().v||'結尾')+'」');next();}
+  function expectIdent(what){var t=next();if(t.t!=='ident')throw new Error('預期'+(what||'變數名稱')+'，但看到「'+(t.v||'結尾')+'」');return t.v;}
+
+  function parseExpr(){
+    if(isKw('let')){
+      next();var rec=false;
+      if(isKw('rec')){next();rec=true;}
+      var name=expectIdent('let 綁定的名稱'),params=[];
+      while(peek().t==='ident')params.push(next().v);
+      expectOp('=');
+      var value=parseExpr();expectKw('in');var body=parseExpr();
+      if(params.length)value={kind:'fun',params:params,body:value};
+      return{kind:'let',name:name,rec:rec,value:value,body:body};
+    }
+    if(isKw('fun')){
+      next();var ps=[expectIdent('fun 參數')];
+      while(peek().t==='ident')ps.push(next().v);
+      expectOp('->');
+      return{kind:'fun',params:ps,body:parseExpr()};
+    }
+    if(isKw('if')){
+      next();var cond=parseExpr();expectKw('then');
+      var then=parseExpr();expectKw('else');var els=parseExpr();
+      return{kind:'if',cond:cond,then:then,else:els};
+    }
+    return parseOr();
+  }
+  function parseOr(){var l=parseAnd();while(isOp('||')){next();l={kind:'binop',op:'||',left:l,right:parseAnd()};}return l;}
+  function parseAnd(){var l=parseCmp();while(isOp('&&')){next();l={kind:'binop',op:'&&',left:l,right:parseCmp()};}return l;}
+  function parseCmp(){
+    var l=parseCons(),t=peek();
+    if(t.t==='op'&&['=','<','>','<=','>=','<>'].indexOf(t.v)>=0){
+      /* 注意：xs = [] 這種串列相等在本教學版不支援（比較只接受整數）——
+         但範例 map/len 用它判空，故特例：與 [] 比較視為串列判空。 */
+      next();var r=parseCons();
+      return{kind:'binop',op:t.v,left:l,right:r};
+    }
+    return l;
+  }
+  function parseCons(){var l=parseAdd();if(isOp('::')){next();return{kind:'binop',op:'::',left:l,right:parseCons()};}return l;}
+  function parseAdd(){var l=parseMul();while(isOp('+')||isOp('-')){var op=next().v;l={kind:'binop',op:op,left:l,right:parseMul()};}return l;}
+  function parseMul(){var l=parseApp();while(isOp('*')||isOp('/')){var op=next().v;l={kind:'binop',op:op,left:l,right:parseApp()};}return l;}
+  function startsAtom(t){
+    return t.t==='int'||t.t==='string'||t.t==='ident'||
+      (t.t==='kw'&&(t.v==='true'||t.v==='false'))||
+      (t.t==='op'&&(t.v==='('||t.v==='['));
+  }
+  function parseApp(){
+    var e=parseAtom();
+    while(startsAtom(peek()))e={kind:'app',fn:e,arg:parseAtom()};
+    return e;
+  }
+  function parseAtom(){
+    var t=peek();
+    if(t.t==='int'){next();return{kind:'lit',type:'int',value:t.v};}
+    if(t.t==='string'){next();return{kind:'lit',type:'string',value:t.v};}
+    if(isKw('true')||isKw('false')){next();return{kind:'lit',type:'bool',value:t.v==='true'};}
+    if(t.t==='ident'){next();return{kind:'var',name:t.v};}
+    if(isOp('-')){next();return{kind:'binop',op:'-',left:{kind:'lit',type:'int',value:0},right:parseAtom()};}
+    if(isOp('(')){
+      next();
+      if(isOp(')')){next();return{kind:'lit',type:'unit',value:null};}
+      var e=parseExpr();
+      if(isOp(',')){next();var e2=parseExpr();expectOp(')');return{kind:'pair',left:e,right:e2};}
+      expectOp(')');return e;
+    }
+    if(isOp('[')){
+      next();
+      if(isOp(']')){next();return{kind:'list',items:[]};}
+      var items=[parseExpr()];
+      while(isOp(';')){next();items.push(parseExpr());}
+      expectOp(']');return{kind:'list',items:items};
+    }
+    throw new Error('預期運算式，但看到「'+(t.v||'結尾')+'」');
+  }
+  var ast=parseExpr();
+  if(peek().t!=='eof')throw new Error('無法解析的尾段：「'+peek().v+'」附近');
+  return ast;
+}
+
+/* ---------- 型別 ---------- */
+var nextVarId=0,trace=[];
+function freshVar(){return{kind:'var',id:nextVarId++,instance:null};}
+function con(name,args){return{kind:'con',name:name,args:args||[]};}
+function tInt(){return con('int');}function tBool(){return con('bool');}
+function tFun(a,b){return con('->',[a,b]);}
+function tPair(a,b){return con('*',[a,b]);}
+function tList(a){return con('list',[a]);}
+function prune(t){
+  if(t.kind==='var'&&t.instance){t.instance=prune(t.instance);return t.instance;}
+  return t;
+}
+var displayNames={},displayCounter=0;
+function varName(id){
+  if(!(id in displayNames))displayNames[id]=displayCounter++;
+  var n=displayNames[id],letters='abcdefghijklmnopqrstuvwxyz';
+  return "'"+letters[n%26]+(n>=26?String(Math.floor(n/26)):'');
+}
+function typeToString(t,prec,nameFn){
+  prec=prec||0;t=prune(t);
+  if(t.kind==='var')return nameFn?nameFn(t.id):varName(t.id);
+  if(t.name==='->'){
+    var s=typeToString(t.args[0],3,nameFn)+' -> '+typeToString(t.args[1],1,nameFn);
+    return prec>1?'('+s+')':s;
+  }
+  if(t.name==='*'){
+    var s2=typeToString(t.args[0],3,nameFn)+' * '+typeToString(t.args[1],3,nameFn);
+    return prec>2?'('+s2+')':s2;
+  }
+  if(t.name==='list'){
+    var inner=prune(t.args[0]);
+    var s3=(inner.kind==='con'&&(inner.name==='->'||inner.name==='*'))
+      ?'('+typeToString(inner,0,nameFn)+') list':typeToString(inner,3,nameFn)+' list';
+    return s3;
+  }
+  return t.name;
+}
+function canonicalTypeString(t){
+  var map={},counter=0,letters='abcdefghijklmnopqrstuvwxyz';
+  return typeToString(t,0,function(id){
+    if(!(id in map))map[id]=counter++;
+    var n=map[id];return "'"+letters[n%26]+(n>=26?String(Math.floor(n/26)):'');
+  });
+}
+function occursIn(v,t){
+  t=prune(t);
+  if(t.kind==='var')return t.id===v.id;
+  return t.args.some(function(a){return occursIn(v,a);});
+}
+function unify(a,b,why){
+  a=prune(a);b=prune(b);
+  if(a.kind==='var'&&b.kind==='var'&&a.id===b.id)return;
+  trace.push('統一 '+typeToString(a)+' = '+typeToString(b)+(why?'（'+why+'）':''));
+  if(a.kind==='var'){
+    if(occursIn(a,b))throw new Error('Occurs check 失敗：'+varName(a.id)+' 出現在 '+typeToString(b)+
+      ' 之中，把 '+varName(a.id)+' 綁成包含自己的型別會形成無限型別（例如 fun x -> x x 要求 x 同時是值又是接受自己的函數），HM 型別系統拒絕這種自我套用。');
+    a.instance=b;return;
+  }
+  if(b.kind==='var'){unify(b,a,why);return;}
+  if(a.name!==b.name||a.args.length!==b.args.length)
+    throw new Error('型別不符：'+typeToString(a)+' 與 '+typeToString(b)+' 無法統一');
+  for(var i=0;i<a.args.length;i++)unify(a.args[i],b.args[i],why);
+}
+
+/* ---------- 型別方案（scheme） ---------- */
+function ftvType(t,acc){
+  acc=acc||{};t=prune(t);
+  if(t.kind==='var')acc[t.id]=t;
+  else t.args.forEach(function(a){ftvType(a,acc);});
+  return acc;
+}
+function ftvEnv(env){
+  var acc={};
+  Object.keys(env).forEach(function(name){
+    var scheme=env[name],vars=ftvType(scheme.type,{});
+    Object.keys(vars).forEach(function(id){
+      if(scheme.vars.indexOf(+id)<0)acc[id]=vars[id];});
+  });
+  return acc;
+}
+function generalize(env,t){
+  var envFree=ftvEnv(env),typeFree=ftvType(t,{});
+  var vars=Object.keys(typeFree).map(Number).filter(function(id){return !envFree[id];});
+  if(vars.length)trace.push('泛化（generalize）：量化 '+vars.map(varName).join(', ')+
+    '，得到 ∀'+vars.map(varName).join(' ')+'. '+typeToString(t));
+  return{vars:vars,type:t};
+}
+function instantiate(scheme){
+  var mapping={};
+  scheme.vars.forEach(function(id){mapping[id]=freshVar();});
+  function copy(t){
+    t=prune(t);
+    if(t.kind==='var')return mapping[t.id]||t;
+    return con(t.name,t.args.map(copy));
+  }
+  var out=copy(scheme.type);
+  if(scheme.vars.length)trace.push('實例化（instantiate）：得到 '+typeToString(out));
+  return out;
+}
+function mono(t){return{vars:[],type:t};}
+function builtinEnv(){
+  function scheme(make){ /* make(fresh) 以新變數建型別並量化全部 */
+    var before=nextVarId,t=make();
+    var vars=[];for(var i=before;i<nextVarId;i++)vars.push(i);
+    return{vars:vars,type:t};
+  }
+  var env={};
+  env.fst=scheme(function(){var a=freshVar(),b=freshVar();return tFun(tPair(a,b),a);});
+  env.snd=scheme(function(){var a=freshVar(),b=freshVar();return tFun(tPair(a,b),b);});
+  env.head=scheme(function(){var a=freshVar();return tFun(tList(a),a);});
+  env.tail=scheme(function(){var a=freshVar();return tFun(tList(a),tList(a));});
+  env.length=scheme(function(){var a=freshVar();return tFun(tList(a),tInt());});
+  env.not=mono(tFun(tBool(),tBool()));
+  return env;
+}
+function extend(env,name,scheme){
+  var out=Object.assign({},env);out[name]=scheme;return out;
+}
+
+/* ---------- Algorithm W ---------- */
+function inferNode(node,env){
+  switch(node.kind){
+    case 'lit':return con(node.type);
+    case 'var':{
+      var scheme=env[node.name];
+      if(!scheme)throw new Error('未綁定的變數：'+node.name+'（不在作用域內，也不是內建函數）');
+      return instantiate(scheme);
+    }
+    case 'fun':{
+      var e=env,paramTypes=[];
+      node.params.forEach(function(p){
+        var v=freshVar();paramTypes.push(v);
+        trace.push('假設參數 '+p+' : '+varName(v.id));
+        e=extend(e,p,mono(v));
+      });
+      var bodyT=inferNode(node.body,e),t=bodyT;
+      for(var i=paramTypes.length-1;i>=0;i--)t=tFun(paramTypes[i],t);
+      return t;
+    }
+    case 'app':{
+      var fnT=inferNode(node.fn,env),argT=inferNode(node.arg,env),res=freshVar();
+      unify(fnT,tFun(argT,res),'函數套用：被套用者必須是函數');
+      return res;
+    }
+    case 'let':{
+      if(node.rec){
+        var placeholder=freshVar();
+        trace.push('let rec：先假設 '+node.name+' : '+varName(placeholder.id));
+        var recEnv=extend(env,node.name,mono(placeholder));
+        var valT=inferNode(node.value,recEnv);
+        unify(placeholder,valT,'let rec 定義與假設一致');
+        return inferNode(node.body,extend(env,node.name,generalize(env,prune(placeholder))));
+      }
+      var vt=inferNode(node.value,env);
+      return inferNode(node.body,extend(env,node.name,generalize(env,vt)));
+    }
+    case 'if':{
+      unify(inferNode(node.cond,env),tBool(),'if 條件必須是 bool');
+      var tt=inferNode(node.then,env),et=inferNode(node.else,env);
+      unify(tt,et,'if 兩個分支型別必須相同');
+      return tt;
+    }
+    case 'pair':return tPair(inferNode(node.left,env),inferNode(node.right,env));
+    case 'list':{
+      var elem=freshVar();
+      node.items.forEach(function(item){
+        unify(elem,inferNode(item,env),'串列元素型別必須一致');});
+      return tList(elem);
+    }
+    case 'binop':{
+      var op=node.op;
+      if(op==='::'){
+        var headT=inferNode(node.left,env),tailT=inferNode(node.right,env);
+        unify(tailT,tList(headT),':: 右邊必須是同元素型別的串列');
+        return tList(headT);
+      }
+      if(op==='&&'||op==='||'){
+        unify(inferNode(node.left,env),tBool(),op+' 左邊必須是 bool');
+        unify(inferNode(node.right,env),tBool(),op+' 右邊必須是 bool');
+        return tBool();
+      }
+      if(['+','-','*','/'].indexOf(op)>=0){
+        unify(inferNode(node.left,env),tInt(),op+' 左邊必須是 int');
+        unify(inferNode(node.right,env),tInt(),op+' 右邊必須是 int');
+        return tInt();
+      }
+      /* 比較：特例允許與 [] 比較判空（教學簡化，頁面已標示比較只接受整數；
+         此特例讓遞迴串列範例可寫，型別仍由另一邊決定） */
+      var isEmptyList=function(n){return n.kind==='list'&&n.items.length===0;};
+      if(op==='='&&(isEmptyList(node.left)||isEmptyList(node.right))){
+        var other=isEmptyList(node.left)?node.right:node.left;
+        var elem2=freshVar();
+        unify(inferNode(other,env),tList(elem2),'與 [] 比較：另一邊必須是串列（判空特例）');
+        return tBool();
+      }
+      unify(inferNode(node.left,env),tInt(),op+' 左邊必須是 int（本教學版比較只接受整數）');
+      unify(inferNode(node.right,env),tInt(),op+' 右邊必須是 int（本教學版比較只接受整數）');
+      return tBool();
+    }
+  }
+  throw new Error('未知的 AST 節點：'+node.kind);
+}
+function inferDetailed(src){
+  nextVarId=0;trace=[];displayNames={};displayCounter=0;
+  try{
+    var ast=parse(src);
+    var env=builtinEnv();
+    /* 內建函數的量化變數佔用了前面的編號；重置計數器會與之衝突，
+       故保留編號，追蹤與結果的變數名以建立順序為準。 */
+    var t=inferNode(ast,env);
+    return{ok:true,type:canonicalTypeString(t),trace:trace.slice(),ast:ast};
+  }catch(e){
+    return{ok:false,error:e.message,trace:trace.slice()};
+  }
+}
+function infer(src){
+  var r=inferDetailed(src);
+  return r.ok?r.type:'錯誤：'+r.error;
+}
+
+/* ---------- UI ---------- */
+function $(id){return document.getElementById(id);}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+function run(){
+  var r=inferDetailed($('expr').value);
+  $('result').innerHTML=r.ok
+    ?'<div class="result"><span class="mut">推論型別：</span> '+esc(r.type)+'</div>'
+    :'<div class="err">❌ '+esc(r.error)+'</div>';
+  $('trace').innerHTML=r.trace.length
+    ?'<ol class="steps">'+r.trace.map(function(s){return '<li class="mono">'+esc(s)+'</li>';}).join('')+'</ol>'
+    :'<p class="mut">（沒有統一步驟：例如單一常數）</p>';
+}
+$('presets').innerHTML=PRESETS.map(function(p,i){
+  return '<button class="secondary" data-preset="'+i+'">'+esc(p.name)+'</button>';}).join('');
+Array.prototype.forEach.call(document.querySelectorAll('[data-preset]'),function(b){
+  b.addEventListener('click',function(){$('expr').value=PRESETS[+b.getAttribute('data-preset')].expr;run();});});
+$('run').addEventListener('click',run);
+run();
+
+window.__app={PRESETS:PRESETS,tokenize:tokenize,parse:parse,infer:infer,
+ inferDetailed:inferDetailed,typeToString:typeToString,canonicalTypeString:canonicalTypeString};
+</script>
+</body>
+</html>
